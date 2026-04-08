@@ -1,0 +1,213 @@
+version: "3.5"
+
+x-kafka-common:
+  &kafka-common
+  image: bitnamilegacy/kafka:3.7
+  restart: always
+  environment:
+    &kafka-common-env
+    KAFKA_ENABLE_KRAFT: yes
+    ALLOW_PLAINTEXT_LISTENER: yes
+    KAFKA_KRAFT_CLUSTER_ID: practicum
+    KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+    KAFKA_CFG_PROCESS_ROLES: broker,controller
+    KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+    KAFKA_CFG_INTER_BROKER_LISTENER_NAME: INTERNAL
+    KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@kafka-0:9093,1@kafka-1:9093,2@kafka-2:9093
+    KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "false"
+  networks:
+    - proxynet
+
+services:
+  kafka-0:
+    <<: *kafka-common
+    container_name: kafka-0
+    ports:
+      - "127.0.0.1:9094:9094"
+    environment:
+      <<: *kafka-common-env
+      KAFKA_CFG_NODE_ID: 0
+      KAFKA_CFG_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_CFG_ADVERTISED_LISTENERS: INTERNAL://kafka-0:9092,EXTERNAL://127.0.0.1:9094
+    volumes:
+      - kafka_0_data:/bitnami/kafka
+
+  kafka-1:
+    <<: *kafka-common
+    container_name: kafka-1
+    ports:
+      - "127.0.0.1:9095:9094"
+    environment:
+      <<: *kafka-common-env
+      KAFKA_CFG_NODE_ID: 1
+      KAFKA_CFG_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_CFG_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://127.0.0.1:9095
+    volumes:
+      - kafka_1_data:/bitnami/kafka
+
+  kafka-2:
+    <<: *kafka-common
+    container_name: kafka-2
+    ports:
+      - "127.0.0.1:9096:9094"
+    environment:
+      <<: *kafka-common-env
+      KAFKA_CFG_NODE_ID: 2
+      KAFKA_CFG_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_CFG_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://127.0.0.1:9096
+    volumes:
+      - kafka_2_data:/bitnami/kafka
+
+  ui:
+    image: provectuslabs/kafka-ui:v0.7.0
+    restart: always
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      - kafka-0
+      - kafka-1
+      - kafka-2
+    environment:
+      KAFKA_CLUSTERS_0_NAME: kraft
+      KAFKA_CLUSTERS_0_BOOTSTRAP_SERVERS: kafka-0:9092,kafka-1:9092,kafka-2:9092
+    networks:
+      - proxynet
+
+
+  postgres:
+    image: debezium/postgres:16
+    hostname: postgres
+    container_name: postgres
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: postgres-user
+      POSTGRES_PASSWORD: postgres-pw
+      POSTGRES_DB: customers
+    volumes:
+      - ./postgres/custom-config.conf:/etc/postgresql/postgresql.conf
+      - ./postgres/init-scripts:/docker-entrypoint-initdb.d
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf
+    networks:
+      - proxynet
+
+  kafka-connect:
+    build:
+      context: ./connector/build
+    container_name: kafka-connect
+    ports:
+      - "127.0.0.1:8083:8083"
+      - "127.0.0.1:9404:9404"
+    depends_on:
+      - kafka-0
+      - kafka-1
+      - kafka-2
+      - postgres
+    environment:
+      BOOTSTRAP_SERVERS: kafka-0:9092,kafka-1:9092,kafka-2:9092
+      REST_PORT: 8083
+      REST_ADVERTISED_HOST_NAME: kafka-connect
+      GROUP_ID: kafka-connect
+
+      CONFIG_STORAGE_TOPIC: connect-config-storage
+      OFFSET_STORAGE_TOPIC: connect-offset-storage
+      STATUS_STORAGE_TOPIC: connect-status-storage
+      CONFIG_STORAGE_REPLICATION_FACTOR: 3
+      OFFSET_STORAGE_REPLICATION_FACTOR: 3
+      STATUS_STORAGE_REPLICATION_FACTOR: 3
+
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+
+      INTERNAL_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      INTERNAL_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      INTERNAL_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      INTERNAL_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+
+      PLUGIN_PATH: /usr/share/java,/etc/kafka-connect/jars
+
+      JMX_PORT: 9999
+      KAFKA_JMX_OPTS: >-
+        -Djava.rmi.server.hostname=127.0.0.1
+        -Dcom.sun.management.jmxremote=true
+        -Dcom.sun.management.jmxremote.authenticate=false
+        -Dcom.sun.management.jmxremote.ssl=false
+        -Dcom.sun.management.jmxremote.port=9999
+        -Dcom.sun.management.jmxremote.rmi.port=9999
+
+      KAFKA_OPTS: >-
+        -javaagent:/opt/jmx-exporter/jmx_prometheus_javaagent.jar=9404:/opt/jmx-exporter/config.yml
+    command:
+      - bash
+      - -c
+      - |
+        /docker-entrypoint.sh start &
+        /opt/connectors/register-connector.sh
+        wait
+
+    volumes:
+      - ./connector/confluent-hub-components/:/etc/kafka-connect/jars
+      - ./connect-data:/data
+      - ./connector/config/postgres-connector.json:/etc/kafka-connect/config/postgres-connector.json:ro
+      - ./connector/register-connector.sh:/opt/connectors/register-connector.sh:ro
+    networks:
+      - proxynet
+
+  init-topics:
+    image: bitnamilegacy/kafka:3.7
+    container_name: init-topics
+    depends_on:
+      - kafka-0
+      - kafka-1
+      - kafka-2
+    volumes:
+      - ./kafka/topics:/kafka/topics
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        /bin/bash /kafka/topics/00_create-topics.sh
+    restart: "no"
+    networks:
+      - proxynet
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: prometheus
+    restart: always
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - kafka-connect
+    networks:
+      - proxynet
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: grafana
+    restart: always
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    depends_on:
+      - prometheus
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - proxynet
+
+networks:
+  proxynet:
+    name: custom_network
+
+volumes:
+  kafka_0_data:
+  kafka_1_data:
+  kafka_2_data:
+  grafana_data:
